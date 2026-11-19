@@ -1,0 +1,165 @@
+name: Check GitHub Accounts
+
+on:
+  repository_dispatch:
+    types: [GitHub]
+
+permissions:
+  contents: read
+
+jobs:
+  GitHub:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check account statuses 🔍
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACCOUNTS: ${{ vars.ACCOUNT_LIST }}
+        run: |
+          set -uo pipefail
+
+          if [ -z "${ACCOUNTS:-}" ]; then
+            echo "::error::Variable ACCOUNT_LIST is empty or not set"
+            exit 1
+          fi
+
+          REPORT_FILE="$RUNNER_TEMP/accounts_report.txt"
+          : > "$REPORT_FILE"
+
+          # Counters
+          ACTIVE=0
+          SUSPENDED=0
+          NOTFOUND=0
+          OTHER=0
+          TOTAL=0
+
+          {
+            echo "## 🔍 GitHub Account Status Report"
+            echo ""
+            echo "| Username | Status | HTTP |"
+            echo "|----------|--------|------|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "🔍 GitHub Account Status Report" >> "$REPORT_FILE"
+          echo "🕒 Generated: $(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> "$REPORT_FILE"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━" >> "$REPORT_FILE"
+          echo "" >> "$REPORT_FILE"
+
+          echo "$ACCOUNTS" | tr ',' '\n' | while read -r raw; do
+            user="$(echo "$raw" | xargs)"
+            [ -z "$user" ] && continue
+
+            code=$(curl -sS -o /tmp/body.json -w "%{http_code}" \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/users/$user" || true)
+            [ -z "$code" ] && code="000"
+
+            case "$code" in
+              200)
+                status="ACTIVE"
+                emoji="✅"
+                label="Active"
+                ;;
+              404)
+                status="NOT FOUND"
+                emoji="❌"
+                label="Not found"
+                ;;
+              403)
+                msg=$(jq -r '.message // "forbidden"' /tmp/body.json 2>/dev/null || echo "forbidden")
+                if echo "$msg" | grep -qi "suspended"; then
+                  status="SUSPENDED"
+                  emoji="🚫"
+                  label="Suspended"
+                else
+                  status="FORBIDDEN"
+                  emoji="⚠️"
+                  label="Forbidden"
+                fi
+                ;;
+              000)
+                status="REQUEST FAILED"
+                emoji="🌐"
+                label="Request failed"
+                ;;
+              *)
+                status="HTTP $code"
+                emoji="❓"
+                label="Unknown ($code)"
+                ;;
+            esac
+
+            # Console log
+            printf "%s %-30s %s (HTTP %s)\n" "$emoji" "$user" "$label" "$code"
+
+            # GitHub Step Summary table row
+            echo "| \`$user\` | $emoji $label | $code |" >> "$GITHUB_STEP_SUMMARY"
+
+            # Telegram line
+            echo "$emoji $user — $label (HTTP $code)" >> "$REPORT_FILE"
+
+            sleep 1
+          done
+
+          # ---------- Summary counts (recomputed from file) ----------
+          TOTAL=$(grep -cE '^(✅|❌|🚫|⚠️|🌐|❓)' "$REPORT_FILE" || true)
+          ACTIVE=$(grep -c '^✅' "$REPORT_FILE" || true)
+          NOTFOUND=$(grep -c '^❌' "$REPORT_FILE" || true)
+          SUSPENDED=$(grep -c '^🚫' "$REPORT_FILE" || true)
+          OTHER=$(( TOTAL - ACTIVE - NOTFOUND - SUSPENDED ))
+
+          {
+            echo ""
+            echo "### 📊 Summary"
+            echo "- 📦 Total checked: **$TOTAL**"
+            echo "- ✅ Active: **$ACTIVE**"
+            echo "- 🚫 Suspended: **$SUSPENDED**"
+            echo "- ❌ Not found: **$NOTFOUND**"
+            echo "- ⚠️ Other / errors: **$OTHER**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━" >> "$REPORT_FILE"
+          echo "📊 Summary" >> "$REPORT_FILE"
+          echo "📦 Total checked : $TOTAL" >> "$REPORT_FILE"
+          echo "✅ Active        : $ACTIVE" >> "$REPORT_FILE"
+          echo "🚫 Suspended     : $SUSPENDED" >> "$REPORT_FILE"
+          echo "❌ Not found     : $NOTFOUND" >> "$REPORT_FILE"
+          echo "⚠️ Other/errors  : $OTHER" >> "$REPORT_FILE"
+
+          # ---------- Send to Telegram ----------
+          TOKEN="${{ secrets.TELEGRAM_BOT_TOKEN }}"
+          CHAT_ID="${{ secrets.TELEGRAM_CHAT_ID }}"
+
+          if [ -z "$TOKEN" ] || [ -z "$CHAT_ID" ]; then
+            echo "::warning::⚠️ TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not set; skipping Telegram notification"
+            exit 0
+          fi
+
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          echo "" >> "$REPORT_FILE"
+          echo "🔗 View full run: $RUN_URL" >> "$REPORT_FILE"
+
+          # Telegram limit is 4096 chars; truncate safely
+          MESSAGE="$(head -c 3800 "$REPORT_FILE")"
+          if [ "$(wc -c < "$REPORT_FILE")" -gt 3800 ]; then
+            MESSAGE="${MESSAGE}
+          … ✂️ (truncated — see full run link)"
+          fi
+
+          jq -n --arg chat_id "$CHAT_ID" --arg text "$MESSAGE" \
+            '{chat_id: $chat_id, text: $text, disable_web_page_preview: true}' \
+            > /tmp/tg_payload.json
+
+          resp=$(curl -sS -X POST \
+            "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+            -H "Content-Type: application/json" \
+            --data @/tmp/tg_payload.json)
+
+          if echo "$resp" | jq -e '.ok == true' >/dev/null 2>&1; then
+            echo "✅ Telegram notification sent 🎉"
+          else
+            echo "::error::❌ Telegram send failed: $resp"
+            exit 1
+          fi
