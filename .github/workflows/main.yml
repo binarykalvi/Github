@@ -26,20 +26,15 @@ jobs:
           fi
 
           REPORT_FILE="$RUNNER_TEMP/accounts_report.txt"
-          LOG_FILE="$RUNNER_TEMP/accounts_log.txt"
           : > "$REPORT_FILE"
-          : > "$LOG_FILE"
 
-          # ---------- Console log header ----------
-          echo "🔍 GitHub Account Status Report"        | tee -a "$LOG_FILE"
-          echo "🕒 Generated: $(date -u '+%Y-%m-%d %H:%M:%S UTC')" | tee -a "$LOG_FILE"
-          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━" | tee -a "$LOG_FILE"
+          echo "🔍 GitHub Account Status Report"
+          echo "🕒 Generated: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
-          # Telegram header
-          echo "🔍 GitHub Account Status Report" >> "$REPORT_FILE"
-          echo "🕒 Generated: $(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> "$REPORT_FILE"
-          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━" >> "$REPORT_FILE"
-          echo "" >> "$REPORT_FILE"
+          printf '🔍 GitHub Account Status Report\n' >> "$REPORT_FILE"
+          printf '🕒 Generated: %s\n' "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> "$REPORT_FILE"
+          printf '━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n' >> "$REPORT_FILE"
 
           # ---------- Pre-flight token check ----------
           echo "🔐 Verifying GitHub token…"
@@ -48,16 +43,25 @@ jobs:
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/rate_limit" 2>/dev/null) || auth_code="000"
           if [ "$auth_code" = "200" ]; then
-            echo "✅ Token valid" | tee -a "$LOG_FILE"
+            echo "[OK] ✅ Token valid"
           else
             echo "::warning::⚠️ Token auth check returned HTTP $auth_code"
           fi
-          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━" | tee -a "$LOG_FILE"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
           # ---------- Loop one by one ----------
-          echo "$ACCOUNTS" | tr ',' '\n' | while read -r raw; do
-            user="$(echo "$raw" | xargs)"
+          printf '%s\n' "$ACCOUNTS" | tr ',' '\n' | while IFS= read -r raw || [ -n "$raw" ]; do
+
+            # 🔑 SANITIZE: strip ALL whitespace + control chars, keep only [A-Za-z0-9-]
+            user=$(printf '%s' "$raw" | tr -d '[:space:][:cntrl:]' | tr -cd '[:alnum:]-')
+
             [ -z "$user" ] && continue
+
+            # Extra safety: GitHub usernames are max 39 chars
+            if [ "${#user}" -gt 39 ]; then
+              printf '::warning::⏭️ Skipping invalid username (too long): %s\n' "$user"
+              continue
+            fi
 
             code=$(curl -sS -4 \
               --connect-timeout 10 \
@@ -73,9 +77,9 @@ jobs:
               "https://api.github.com/users/$user" 2>/tmp/curl_err.txt) || true
             [ -z "$code" ] && code="000"
 
-            # Fallback: gh api
+            # Fallback via gh cli
             if [ "$code" = "000" ]; then
-              echo "   🔄 curl failed for $user — trying gh api fallback…" | tee -a "$LOG_FILE"
+              printf '   🔄 curl failed for %s — trying gh api fallback…\n' "$user"
               gh_out=$(gh api "users/$user" --include 2>&1) || true
               if echo "$gh_out" | grep -qE '^HTTP/[0-9.]+ 200'; then code="200"
               elif echo "$gh_out" | grep -qE '^HTTP/[0-9.]+ 404'; then code="404"
@@ -104,40 +108,38 @@ jobs:
                 emoji="⏳"; label="Rate limited" ;;
               000)
                 err=$(head -1 /tmp/curl_err.txt 2>/dev/null || echo "unknown")
-                echo "   ⚠️ Curl error for $user: $err" | tee -a "$LOG_FILE"
+                printf '   ⚠️ Curl error for %s: %s\n' "$user" "$err"
                 emoji="🌐"; label="Connection failed" ;;
               *)
                 emoji="❓"; label="HTTP $code" ;;
             esac
 
-            line=$(printf "%s %-30s %s (HTTP %s)" "$emoji" "$user" "$label" "$code")
-            echo "$line" | tee -a "$LOG_FILE"                    # 👈 console log
-            echo "$emoji $user — $label (HTTP $code)" >> "$REPORT_FILE"   # 👈 Telegram
+            printf '%s %-30s %s (HTTP %s)\n' "$emoji" "$user" "$label" "$code"
+            printf '%s %s — %s (HTTP %s)\n' "$emoji" "$user" "$label" "$code" >> "$REPORT_FILE"
 
             sleep $(( 2 + RANDOM % 2 ))
           done
 
-          # ---------- Summary ----------
-          TOTAL=$(grep -cE '^(✅|❌|🚫|⚠️|🌐|❓|🔐|⏳)' "$LOG_FILE" || true)
-          ACTIVE=$(grep -c '^✅' "$LOG_FILE" || true)
-          SUSPENDED=$(grep -c '^🚫' "$LOG_FILE" || true)
+          # ---------- Summary (from REPORT_FILE only — no token line pollution) ----------
+          TOTAL=$(grep -cE '^(✅|🚫|⚠️|🌐|❓|🔐|⏳) ' "$REPORT_FILE" || true)
+          ACTIVE=$(grep -c '^✅ ' "$REPORT_FILE" || true)
+          SUSPENDED=$(grep -c '^🚫 ' "$REPORT_FILE" || true)
           OTHER=$(( TOTAL - ACTIVE - SUSPENDED ))
 
-          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━" | tee -a "$LOG_FILE"
-          echo "📊 Summary"                                    | tee -a "$LOG_FILE"
-          echo "📦 Total checked        : $TOTAL"               | tee -a "$LOG_FILE"
-          echo "✅ Active                : $ACTIVE"             | tee -a "$LOG_FILE"
-          echo "🚫 Suspended / Deleted  : $SUSPENDED"          | tee -a "$LOG_FILE"
-          echo "⚠️ Errors / other       : $OTHER"              | tee -a "$LOG_FILE"
-          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━" | tee -a "$LOG_FILE"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "📊 Summary"
+          printf '📦 Total checked        : %s\n' "$TOTAL"
+          printf '✅ Active                : %s\n' "$ACTIVE"
+          printf '🚫 Suspended / Deleted  : %s\n' "$SUSPENDED"
+          printf '⚠️ Errors / other       : %s\n' "$OTHER"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
-          # Telegram summary
-          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━" >> "$REPORT_FILE"
-          echo "📊 Summary" >> "$REPORT_FILE"
-          echo "📦 Total checked          : $TOTAL" >> "$REPORT_FILE"
-          echo "✅ Active                  : $ACTIVE" >> "$REPORT_FILE"
-          echo "🚫 Suspended / Deleted    : $SUSPENDED" >> "$REPORT_FILE"
-          echo "⚠️ Errors / other         : $OTHER" >> "$REPORT_FILE"
+          printf '\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n' >> "$REPORT_FILE"
+          printf '📊 Summary\n' >> "$REPORT_FILE"
+          printf '📦 Total checked          : %s\n' "$TOTAL" >> "$REPORT_FILE"
+          printf '✅ Active                  : %s\n' "$ACTIVE" >> "$REPORT_FILE"
+          printf '🚫 Suspended / Deleted    : %s\n' "$SUSPENDED" >> "$REPORT_FILE"
+          printf '⚠️ Errors / other         : %s\n' "$OTHER" >> "$REPORT_FILE"
 
           # ---------- Telegram ----------
           TOKEN="${{ secrets.TELEGRAM_BOT_TOKEN }}"
@@ -148,8 +150,7 @@ jobs:
           fi
 
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          echo "" >> "$REPORT_FILE"
-          echo "🔗 View full run: $RUN_URL" >> "$REPORT_FILE"
+          printf '\n🔗 View full run: %s\n' "$RUN_URL" >> "$REPORT_FILE"
 
           MESSAGE="$(head -c 3800 "$REPORT_FILE")"
           if [ "$(wc -c < "$REPORT_FILE")" -gt 3800 ]; then
