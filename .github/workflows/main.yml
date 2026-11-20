@@ -120,7 +120,7 @@ jobs:
             sleep $(( 2 + RANDOM % 2 ))
           done
 
-          # ---------- Summary (from REPORT_FILE only — no token line pollution) ----------
+          # ---------- Summary ----------
           TOTAL=$(grep -cE '^(✅|🚫|⚠️|🌐|❓|🔐|⏳) ' "$REPORT_FILE" || true)
           ACTIVE=$(grep -c '^✅ ' "$REPORT_FILE" || true)
           SUSPENDED=$(grep -c '^🚫 ' "$REPORT_FILE" || true)
@@ -140,6 +140,22 @@ jobs:
           printf '✅ Active                  : %s\n' "$ACTIVE" >> "$REPORT_FILE"
           printf '🚫 Suspended / Deleted    : %s\n' "$SUSPENDED" >> "$REPORT_FILE"
           printf '⚠️ Errors / other         : %s\n' "$OTHER" >> "$REPORT_FILE"
+
+          # ────────────────────────────────────────────────────
+          # 🔇 Send Telegram ONLY on problems
+          #    - all Active        → silent
+          #    - nothing checked   → silent
+          #    - suspended/errors  → send report
+          # ────────────────────────────────────────────────────
+          if [ "$TOTAL" -eq 0 ]; then
+            echo "🔇 No accounts checked — skipping Telegram."
+            exit 0
+          fi
+
+          if [ "$SUSPENDED" -eq 0 ] && [ "$OTHER" -eq 0 ]; then
+            echo "🔇 All ${ACTIVE} account(s) Active — no Telegram message sent."
+            exit 0
+          fi
 
           # ---------- Telegram ----------
           TOKEN="${{ secrets.TELEGRAM_BOT_TOKEN }}"
@@ -168,7 +184,7 @@ jobs:
             --data @/tmp/tg_payload.json)
 
           if echo "$resp" | jq -e '.ok == true' >/dev/null 2>&1; then
-            echo "✅ Telegram notification sent 🎉"
+            echo "✅ Telegram notification sent (problems found) 🎉"
           else
             echo "::error::❌ Telegram send failed: $resp"; exit 1
           fi
