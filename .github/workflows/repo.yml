@@ -14,7 +14,7 @@ jobs:
       - name: Check repository statuses 🔍
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPOS: ${{ github.event.client_payload.repos || vars.REPO_LIST }}
+          REPOS: ${{ github.event.client_payload.repos || secrets.REPO_LIST }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
@@ -38,7 +38,7 @@ jobs:
           # ---------- Loop one by one ----------
           printf '%s\n' "$REPOS" | tr ',' '\n' | while IFS= read -r raw || [ -n "$raw" ]; do
 
-            # 🔑 Clean up entry
+            # 🔑 Clean up entry (strip whitespace/control chars)
             entry=$(printf '%s' "$raw" | tr -d '[:space:][:cntrl:]')
             [ -z "$entry" ] && continue
 
@@ -54,7 +54,7 @@ jobs:
             repo=$(printf '%s'  "$repo"  | tr -cd '[:alnum:]._-')
             [ -z "$owner" ] || [ -z "$repo" ] && continue
 
-            # GitHub limits
+            # GitHub limits: owner ≤ 39, repo ≤ 100
             [ "${#owner}" -gt 39 ] || [ "${#repo}" -gt 100 ] && continue
 
             full="$owner/$repo"
@@ -62,7 +62,9 @@ jobs:
             code=$(curl -sS -4 \
               --connect-timeout 10 \
               --max-time 30 \
-              --retry 5 --retry-delay 2 --retry-all-errors \
+              --retry 5 \
+              --retry-delay 2 \
+              --retry-all-errors \
               -o /tmp/body.json \
               -w "%{http_code}" \
               -H "Authorization: Bearer $GH_TOKEN" \
