@@ -15,53 +15,36 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPOS: ${{ github.event.client_payload.repos || vars.REPO_LIST }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
+          # 🔇 COMPLETELY HIDE ALL LOGS — nothing reaches the Actions log
+          exec > /dev/null 2>&1
           set -uo pipefail
 
-          if [ -z "${GH_TOKEN:-}" ]; then
-            echo "::error::❌ GH_TOKEN is empty"; exit 1
-          fi
-          if [ -z "${REPOS:-}" ]; then
-            echo "::error::❌ REPO_LIST is empty"; exit 1
-          fi
+          # ---------- Validate env (silent) ----------
+          [ -z "${GH_TOKEN:-}" ] && exit 1
+          [ -z "${REPOS:-}" ] && exit 1
 
           REPORT_FILE="$RUNNER_TEMP/repos_report.txt"
           : > "$REPORT_FILE"
 
-          echo "🔍 GitHub Repository Status Report"
-          echo "🕒 Generated: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-
-          printf '🔍 GitHub Repository Status Report\n' >> "$REPORT_FILE"
-          printf '🕒 Generated: %s\n' "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> "$REPORT_FILE"
-          printf '━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n' >> "$REPORT_FILE"
-
-          # ---------- Pre-flight token check ----------
-          echo "🔐 Verifying GitHub token…"
-          auth_code=$(curl -sS -4 --max-time 15 -o /dev/null -w "%{http_code}" \
+          # ---------- Pre-flight token check (silent) ----------
+          curl -sS -4 --max-time 15 -o /dev/null \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/rate_limit" 2>/dev/null) || auth_code="000"
-          if [ "$auth_code" = "200" ]; then
-            echo "[OK] ✅ Token valid"
-          else
-            echo "::warning::⚠️ Token auth check returned HTTP $auth_code"
-          fi
-          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+            "https://api.github.com/rate_limit" || true
 
           # ---------- Loop one by one ----------
           printf '%s\n' "$REPOS" | tr ',' '\n' | while IFS= read -r raw || [ -n "$raw" ]; do
 
-            # 🔑 Clean up entry (strip whitespace/control chars)
+            # 🔑 Clean up entry
             entry=$(printf '%s' "$raw" | tr -d '[:space:][:cntrl:]')
             [ -z "$entry" ] && continue
 
             # Must contain exactly one "/"
             slash_count=$(printf '%s' "$entry" | tr -cd '/' | wc -c | tr -d ' ')
-            if [ "$slash_count" -ne 1 ]; then
-              printf '::warning::⏭️ Skipping invalid entry (need owner/repo): %s\n' "$entry"
-              continue
-            fi
+            [ "$slash_count" -ne 1 ] && continue
 
             owner="${entry%%/*}"
             repo="${entry#*/}"
@@ -69,37 +52,27 @@ jobs:
             # Sanitize: owner = [A-Za-z0-9-], repo = [A-Za-z0-9._-]
             owner=$(printf '%s' "$owner" | tr -cd '[:alnum:]-')
             repo=$(printf '%s'  "$repo"  | tr -cd '[:alnum:]._-')
+            [ -z "$owner" ] || [ -z "$repo" ] && continue
 
-            if [ -z "$owner" ] || [ -z "$repo" ]; then
-              printf '::warning::⏭️ Skipping invalid entry after sanitize: %s\n' "$entry"
-              continue
-            fi
-
-            # GitHub limits: owner ≤ 39, repo ≤ 100
-            if [ "${#owner}" -gt 39 ] || [ "${#repo}" -gt 100 ]; then
-              printf '::warning::⏭️ Skipping invalid entry (too long): %s/%s\n' "$owner" "$repo"
-              continue
-            fi
+            # GitHub limits
+            [ "${#owner}" -gt 39 ] || [ "${#repo}" -gt 100 ] && continue
 
             full="$owner/$repo"
 
             code=$(curl -sS -4 \
               --connect-timeout 10 \
               --max-time 30 \
-              --retry 5 \
-              --retry-delay 2 \
-              --retry-all-errors \
+              --retry 5 --retry-delay 2 --retry-all-errors \
               -o /tmp/body.json \
               -w "%{http_code}" \
               -H "Authorization: Bearer $GH_TOKEN" \
               -H "Accept: application/vnd.github+json" \
               -H "User-Agent: github-actions-repo-check" \
-              "https://api.github.com/repos/$full" 2>/tmp/curl_err.txt) || true
+              "https://api.github.com/repos/$full" 2>/dev/null) || code="000"
             [ -z "$code" ] && code="000"
 
             # Fallback via gh cli
             if [ "$code" = "000" ]; then
-              printf '   🔄 curl failed for %s — trying gh api fallback…\n' "$full"
               gh_out=$(gh api "repos/$full" --include 2>&1) || true
               if   echo "$gh_out" | grep -qE '^HTTP/[0-9.]+ 200'; then code="200"
               elif echo "$gh_out" | grep -qE '^HTTP/[0-9.]+ 404'; then code="404"
@@ -114,17 +87,12 @@ jobs:
                 is_disabled=$(jq -r '.disabled // false' /tmp/body.json 2>/dev/null || echo false)
                 is_archived=$(jq -r '.archived // false' /tmp/body.json 2>/dev/null || echo false)
                 is_private=$(jq -r  '.private  // false' /tmp/body.json 2>/dev/null || echo false)
-                if [ "$is_disabled" = "true" ]; then
-                  emoji="🚫"; label="Disabled"
-                elif [ "$is_private" = "true" ]; then
-                  emoji="❌"; label="Not Public (private repo)"
-                elif [ "$is_archived" = "true" ]; then
-                  emoji="📦"; label="Archived (read-only)"
-                else
-                  emoji="✅"; label="Public / Active"
+                if   [ "$is_disabled" = "true" ]; then emoji="🚫"; label="Disabled"
+                elif [ "$is_private"  = "true" ]; then emoji="❌"; label="Not Public (private repo)"
+                elif [ "$is_archived" = "true" ]; then emoji="📦"; label="Archived (read-only)"
+                else                                    emoji="✅"; label="Public / Active"
                 fi ;;
-              404)
-                emoji="❌"; label="Not Found / Private / Deleted" ;;
+              404) emoji="❌"; label="Not Found / Private / Deleted" ;;
               403)
                 msg=$(jq -r '.message // "forbidden"' /tmp/body.json 2>/dev/null || echo "forbidden")
                 if   echo "$msg" | grep -qi "disabled";   then emoji="🚫"; label="Disabled"
@@ -132,21 +100,13 @@ jobs:
                 elif echo "$msg" | grep -qi "rate limit"; then emoji="⏳"; label="Rate limited"
                 else                                            emoji="⚠️"; label="Forbidden"
                 fi ;;
-              451)
-                emoji="🚫"; label="Unavailable (legal / DMCA)" ;;
-              401)
-                emoji="🔐"; label="Unauthorized (bad token)" ;;
-              429)
-                emoji="⏳"; label="Rate limited" ;;
-              000)
-                err=$(head -1 /tmp/curl_err.txt 2>/dev/null || echo "unknown")
-                printf '   ⚠️ Curl error for %s: %s\n' "$full" "$err"
-                emoji="🌐"; label="Connection failed" ;;
-              *)
-                emoji="❓"; label="HTTP $code" ;;
+              451) emoji="🚫"; label="Unavailable (legal / DMCA)" ;;
+              401) emoji="🔐"; label="Unauthorized (bad token)" ;;
+              429) emoji="⏳"; label="Rate limited" ;;
+              000) emoji="🌐"; label="Connection failed" ;;
+              *)   emoji="❓"; label="HTTP $code" ;;
             esac
 
-            printf '%s %-45s %s (HTTP %s)\n' "$emoji" "$full" "$label" "$code"
             printf '%s %s — %s (HTTP %s)\n' "$emoji" "$full" "$label" "$code" >> "$REPORT_FILE"
 
             sleep $(( 2 + RANDOM % 2 ))
@@ -159,72 +119,48 @@ jobs:
           DISABLED=$(grep -c '^🚫 ' "$REPORT_FILE" || true)
           NOTFOUND=$(grep -c '^❌ ' "$REPORT_FILE" || true)
           OTHER=$(( TOTAL - ACTIVE - ARCHIVED - DISABLED - NOTFOUND ))
-
-          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-          echo "📊 Summary"
-          printf '📦 Total checked         : %s\n' "$TOTAL"
-          printf '✅ Public / Active        : %s\n' "$ACTIVE"
-          printf '📦 Archived (read-only)  : %s\n' "$ARCHIVED"
-          printf '🚫 Disabled               : %s\n' "$DISABLED"
-          printf '❌ Not Found / Private    : %s\n' "$NOTFOUND"
-          printf '⚠️ Errors / other         : %s\n' "$OTHER"
-          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-
-          printf '\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n' >> "$REPORT_FILE"
-          printf '📊 Summary\n' >> "$REPORT_FILE"
-          printf '📦 Total checked           : %s\n' "$TOTAL" >> "$REPORT_FILE"
-          printf '✅ Public / Active          : %s\n' "$ACTIVE" >> "$REPORT_FILE"
-          printf '📦 Archived (read-only)    : %s\n' "$ARCHIVED" >> "$REPORT_FILE"
-          printf '🚫 Disabled                 : %s\n' "$DISABLED" >> "$REPORT_FILE"
-          printf '❌ Not Found / Private      : %s\n' "$NOTFOUND" >> "$REPORT_FILE"
-          printf '⚠️ Errors / other           : %s\n' "$OTHER" >> "$REPORT_FILE"
-
-          # ────────────────────────────────────────────────────
-          # 🔇 Send Telegram ONLY on problems
-          #    - all Active/Archived → silent
-          #    - nothing checked     → silent
-          #    - Disabled/NotFound/Errors → send report
-          # ────────────────────────────────────────────────────
           PROBLEMS=$(( TOTAL - ACTIVE - ARCHIVED ))
 
-          if [ "$TOTAL" -eq 0 ]; then
-            echo "🔇 No repositories checked — skipping Telegram."
-            exit 0
-          fi
+          # Silent exit on success
+          [ "$TOTAL" -eq 0 ] && exit 0
+          [ "$PROBLEMS" -eq 0 ] && exit 0
 
-          if [ "$PROBLEMS" -eq 0 ]; then
-            echo "🔇 All ${ACTIVE} active + ${ARCHIVED} archived — no Telegram message sent."
-            exit 0
-          fi
-
-          # ---------- Telegram ----------
-          TOKEN="${{ secrets.TELEGRAM_BOT_TOKEN }}"
-          CHAT_ID="${{ secrets.TELEGRAM_CHAT_ID }}"
-
-          if [ -z "$TOKEN" ] || [ -z "$CHAT_ID" ]; then
-            echo "::warning::⚠️ Telegram secrets missing — skipping send"; exit 0
-          fi
+          # ---------- Telegram only on problems ----------
+          [ -z "${TELEGRAM_BOT_TOKEN:-}" ] && exit 0
+          [ -z "${TELEGRAM_CHAT_ID:-}" ]   && exit 0
 
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          printf '\n🔗 View full run: %s\n' "$RUN_URL" >> "$REPORT_FILE"
 
-          MESSAGE="$(head -c 3800 "$REPORT_FILE")"
-          if [ "$(wc -c < "$REPORT_FILE" | tr -d ' ')" -gt 3800 ]; then
+          {
+            printf '🔍 GitHub Repository Status Report\n'
+            printf '🕒 Generated: %s\n' "$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            printf '━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n'
+            cat "$REPORT_FILE"
+            printf '\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n'
+            printf '📊 Summary\n'
+            printf '📦 Total checked           : %s\n' "$TOTAL"
+            printf '✅ Public / Active          : %s\n' "$ACTIVE"
+            printf '📦 Archived (read-only)    : %s\n' "$ARCHIVED"
+            printf '🚫 Disabled                 : %s\n' "$DISABLED"
+            printf '❌ Not Found / Private      : %s\n' "$NOTFOUND"
+            printf '⚠️ Errors / other           : %s\n' "$OTHER"
+            printf '\n🔗 View full run: %s\n' "$RUN_URL"
+          } > /tmp/report_full.txt
+
+          MESSAGE="$(head -c 3800 /tmp/report_full.txt)"
+          if [ "$(wc -c < /tmp/report_full.txt | tr -d ' ')" -gt 3800 ]; then
             MESSAGE="${MESSAGE}
           … ✂️ (truncated — see full run link)"
           fi
 
-          jq -n --arg chat_id "$CHAT_ID" --arg text "$MESSAGE" \
+          jq -n --arg chat_id "$TELEGRAM_CHAT_ID" --arg text "$MESSAGE" \
             '{chat_id: $chat_id, text: $text, disable_web_page_preview: true}' \
             > /tmp/tg_payload.json
 
           resp=$(curl -sS -X POST \
-            "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
             -H "Content-Type: application/json" \
             --data @/tmp/tg_payload.json)
 
-          if echo "$resp" | jq -e '.ok == true' >/dev/null 2>&1; then
-            echo "✅ Telegram notification sent (problems found) 🎉"
-          else
-            echo "::error::❌ Telegram send failed: $resp"; exit 1
-          fi
+          echo "$resp" | jq -e '.ok == true' >/dev/null 2>&1 || exit 1
+          exit 0
