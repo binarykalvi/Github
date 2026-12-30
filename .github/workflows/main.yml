@@ -14,7 +14,7 @@ jobs:
       - name: Check account statuses 🔍
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ACCOUNTS: ${{ github.event.client_payload.accounts || vars.ACCOUNT_LIST }}
+          ACCOUNTS: ${{ github.event.client_payload.accounts || secrets.ACCOUNT_LIST }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
@@ -38,24 +38,31 @@ jobs:
           # ---------- Loop one by one ----------
           printf '%s\n' "$ACCOUNTS" | tr ',' '\n' | while IFS= read -r raw || [ -n "$raw" ]; do
 
+            # 🔑 SANITIZE: strip ALL whitespace + control chars, keep only [A-Za-z0-9-]
             user=$(printf '%s' "$raw" | tr -d '[:space:][:cntrl:]' | tr -cd '[:alnum:]-')
             [ -z "$user" ] && continue
+
+            # Extra safety: GitHub usernames are max 39 chars
             [ "${#user}" -gt 39 ] && continue
 
             code=$(curl -sS -4 \
-              --connect-timeout 10 --max-time 30 \
-              --retry 5 --retry-delay 2 --retry-all-errors \
-              -o /tmp/body.json -w "%{http_code}" \
+              --connect-timeout 10 \
+              --max-time 30 \
+              --retry 5 \
+              --retry-delay 2 \
+              --retry-all-errors \
+              -o /tmp/body.json \
+              -w "%{http_code}" \
               -H "Authorization: Bearer $GH_TOKEN" \
               -H "Accept: application/vnd.github+json" \
               -H "User-Agent: github-actions-account-check" \
               "https://api.github.com/users/$user" 2>/dev/null) || code="000"
             [ -z "$code" ] && code="000"
 
-            # gh cli fallback
+            # Fallback via gh cli
             if [ "$code" = "000" ]; then
               gh_out=$(gh api "users/$user" --include 2>&1) || true
-              if echo "$gh_out" | grep -qE '^HTTP/[0-9.]+ 200'; then code="200"
+              if   echo "$gh_out" | grep -qE '^HTTP/[0-9.]+ 200'; then code="200"
               elif echo "$gh_out" | grep -qE '^HTTP/[0-9.]+ 404'; then code="404"
               elif echo "$gh_out" | grep -qE '^HTTP/[0-9.]+ 403'; then code="403"
               elif echo "$gh_out" | grep -qE '^HTTP/[0-9.]+ 401'; then code="401"
@@ -67,9 +74,10 @@ jobs:
               404) emoji="🚫"; label="Suspended / Deleted" ;;
               403)
                 msg=$(jq -r '.message // "forbidden"' /tmp/body.json 2>/dev/null || echo "forbidden")
-                if echo "$msg" | grep -qi "suspended"; then emoji="🚫"; label="Suspended"
+                if   echo "$msg" | grep -qi "suspended";  then emoji="🚫"; label="Suspended"
                 elif echo "$msg" | grep -qi "rate limit"; then emoji="⏳"; label="Rate limited"
-                else emoji="⚠️"; label="Forbidden"; fi ;;
+                else                                            emoji="⚠️"; label="Forbidden"
+                fi ;;
               401) emoji="🔐"; label="Unauthorized (bad token)" ;;
               429) emoji="⏳"; label="Rate limited" ;;
               000) emoji="🌐"; label="Connection failed" ;;
@@ -77,6 +85,7 @@ jobs:
             esac
 
             printf '%s %s — %s (HTTP %s)\n' "$emoji" "$user" "$label" "$code" >> "$REPORT_FILE"
+
             sleep $(( 2 + RANDOM % 2 ))
           done
 
@@ -111,7 +120,7 @@ jobs:
           } > /tmp/report_full.txt
 
           MESSAGE="$(head -c 3800 /tmp/report_full.txt)"
-          if [ "$(wc -c < /tmp/report_full.txt)" -gt 3800 ]; then
+          if [ "$(wc -c < /tmp/report_full.txt | tr -d ' ')" -gt 3800 ]; then
             MESSAGE="${MESSAGE}
           … ✂️ (truncated — see full run link)"
           fi
