@@ -15,71 +15,45 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACCOUNTS: ${{ github.event.client_payload.accounts || vars.ACCOUNT_LIST }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
+          # 🔇 COMPLETELY HIDE ALL LOGS — nothing reaches the Actions log
+          exec > /dev/null 2>&1
           set -uo pipefail
 
-          if [ -z "${GH_TOKEN:-}" ]; then
-            echo "::error::❌ GH_TOKEN is empty"; exit 1
-          fi
-          if [ -z "${ACCOUNTS:-}" ]; then
-            echo "::error::❌ ACCOUNT_LIST is empty"; exit 1
-          fi
+          # ---------- Validate env (silent) ----------
+          [ -z "${GH_TOKEN:-}" ] && exit 1
+          [ -z "${ACCOUNTS:-}" ] && exit 1
 
           REPORT_FILE="$RUNNER_TEMP/accounts_report.txt"
           : > "$REPORT_FILE"
 
-          echo "🔍 GitHub Account Status Report"
-          echo "🕒 Generated: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-
-          printf '🔍 GitHub Account Status Report\n' >> "$REPORT_FILE"
-          printf '🕒 Generated: %s\n' "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> "$REPORT_FILE"
-          printf '━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n' >> "$REPORT_FILE"
-
-          # ---------- Pre-flight token check ----------
-          echo "🔐 Verifying GitHub token…"
-          auth_code=$(curl -sS -4 --max-time 15 -o /dev/null -w "%{http_code}" \
+          # ---------- Pre-flight token check (silent) ----------
+          curl -sS -4 --max-time 15 -o /dev/null \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/rate_limit" 2>/dev/null) || auth_code="000"
-          if [ "$auth_code" = "200" ]; then
-            echo "[OK] ✅ Token valid"
-          else
-            echo "::warning::⚠️ Token auth check returned HTTP $auth_code"
-          fi
-          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+            "https://api.github.com/rate_limit" || true
 
           # ---------- Loop one by one ----------
           printf '%s\n' "$ACCOUNTS" | tr ',' '\n' | while IFS= read -r raw || [ -n "$raw" ]; do
 
-            # 🔑 SANITIZE: strip ALL whitespace + control chars, keep only [A-Za-z0-9-]
             user=$(printf '%s' "$raw" | tr -d '[:space:][:cntrl:]' | tr -cd '[:alnum:]-')
-
             [ -z "$user" ] && continue
-
-            # Extra safety: GitHub usernames are max 39 chars
-            if [ "${#user}" -gt 39 ]; then
-              printf '::warning::⏭️ Skipping invalid username (too long): %s\n' "$user"
-              continue
-            fi
+            [ "${#user}" -gt 39 ] && continue
 
             code=$(curl -sS -4 \
-              --connect-timeout 10 \
-              --max-time 30 \
-              --retry 5 \
-              --retry-delay 2 \
-              --retry-all-errors \
-              -o /tmp/body.json \
-              -w "%{http_code}" \
+              --connect-timeout 10 --max-time 30 \
+              --retry 5 --retry-delay 2 --retry-all-errors \
+              -o /tmp/body.json -w "%{http_code}" \
               -H "Authorization: Bearer $GH_TOKEN" \
               -H "Accept: application/vnd.github+json" \
               -H "User-Agent: github-actions-account-check" \
-              "https://api.github.com/users/$user" 2>/tmp/curl_err.txt) || true
+              "https://api.github.com/users/$user" 2>/dev/null) || code="000"
             [ -z "$code" ] && code="000"
 
-            # Fallback via gh cli
+            # gh cli fallback
             if [ "$code" = "000" ]; then
-              printf '   🔄 curl failed for %s — trying gh api fallback…\n' "$user"
               gh_out=$(gh api "users/$user" --include 2>&1) || true
               if echo "$gh_out" | grep -qE '^HTTP/[0-9.]+ 200'; then code="200"
               elif echo "$gh_out" | grep -qE '^HTTP/[0-9.]+ 404'; then code="404"
@@ -89,34 +63,20 @@ jobs:
             fi
 
             case "$code" in
-              200)
-                emoji="✅"; label="Active" ;;
-              404)
-                emoji="🚫"; label="Suspended / Deleted" ;;
+              200) emoji="✅"; label="Active" ;;
+              404) emoji="🚫"; label="Suspended / Deleted" ;;
               403)
                 msg=$(jq -r '.message // "forbidden"' /tmp/body.json 2>/dev/null || echo "forbidden")
-                if echo "$msg" | grep -qi "suspended"; then
-                  emoji="🚫"; label="Suspended"
-                elif echo "$msg" | grep -qi "rate limit"; then
-                  emoji="⏳"; label="Rate limited"
-                else
-                  emoji="⚠️"; label="Forbidden"
-                fi ;;
-              401)
-                emoji="🔐"; label="Unauthorized (bad token)" ;;
-              429)
-                emoji="⏳"; label="Rate limited" ;;
-              000)
-                err=$(head -1 /tmp/curl_err.txt 2>/dev/null || echo "unknown")
-                printf '   ⚠️ Curl error for %s: %s\n' "$user" "$err"
-                emoji="🌐"; label="Connection failed" ;;
-              *)
-                emoji="❓"; label="HTTP $code" ;;
+                if echo "$msg" | grep -qi "suspended"; then emoji="🚫"; label="Suspended"
+                elif echo "$msg" | grep -qi "rate limit"; then emoji="⏳"; label="Rate limited"
+                else emoji="⚠️"; label="Forbidden"; fi ;;
+              401) emoji="🔐"; label="Unauthorized (bad token)" ;;
+              429) emoji="⏳"; label="Rate limited" ;;
+              000) emoji="🌐"; label="Connection failed" ;;
+              *)   emoji="❓"; label="HTTP $code" ;;
             esac
 
-            printf '%s %-30s %s (HTTP %s)\n' "$emoji" "$user" "$label" "$code"
             printf '%s %s — %s (HTTP %s)\n' "$emoji" "$user" "$label" "$code" >> "$REPORT_FILE"
-
             sleep $(( 2 + RANDOM % 2 ))
           done
 
@@ -126,65 +86,44 @@ jobs:
           SUSPENDED=$(grep -c '^🚫 ' "$REPORT_FILE" || true)
           OTHER=$(( TOTAL - ACTIVE - SUSPENDED ))
 
-          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-          echo "📊 Summary"
-          printf '📦 Total checked        : %s\n' "$TOTAL"
-          printf '✅ Active                : %s\n' "$ACTIVE"
-          printf '🚫 Suspended / Deleted  : %s\n' "$SUSPENDED"
-          printf '⚠️ Errors / other       : %s\n' "$OTHER"
-          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          # Silent exit on success
+          [ "$TOTAL" -eq 0 ] && exit 0
+          [ "$SUSPENDED" -eq 0 ] && [ "$OTHER" -eq 0 ] && exit 0
 
-          printf '\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n' >> "$REPORT_FILE"
-          printf '📊 Summary\n' >> "$REPORT_FILE"
-          printf '📦 Total checked          : %s\n' "$TOTAL" >> "$REPORT_FILE"
-          printf '✅ Active                  : %s\n' "$ACTIVE" >> "$REPORT_FILE"
-          printf '🚫 Suspended / Deleted    : %s\n' "$SUSPENDED" >> "$REPORT_FILE"
-          printf '⚠️ Errors / other         : %s\n' "$OTHER" >> "$REPORT_FILE"
-
-          # ────────────────────────────────────────────────────
-          # 🔇 Send Telegram ONLY on problems
-          #    - all Active        → silent
-          #    - nothing checked   → silent
-          #    - suspended/errors  → send report
-          # ────────────────────────────────────────────────────
-          if [ "$TOTAL" -eq 0 ]; then
-            echo "🔇 No accounts checked — skipping Telegram."
-            exit 0
-          fi
-
-          if [ "$SUSPENDED" -eq 0 ] && [ "$OTHER" -eq 0 ]; then
-            echo "🔇 All ${ACTIVE} account(s) Active — no Telegram message sent."
-            exit 0
-          fi
-
-          # ---------- Telegram ----------
-          TOKEN="${{ secrets.TELEGRAM_BOT_TOKEN }}"
-          CHAT_ID="${{ secrets.TELEGRAM_CHAT_ID }}"
-
-          if [ -z "$TOKEN" ] || [ -z "$CHAT_ID" ]; then
-            echo "::warning::⚠️ Telegram secrets missing — skipping send"; exit 0
-          fi
+          # ---------- Telegram only on problems ----------
+          [ -z "${TELEGRAM_BOT_TOKEN:-}" ] && exit 0
+          [ -z "${TELEGRAM_CHAT_ID:-}" ]   && exit 0
 
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          printf '\n🔗 View full run: %s\n' "$RUN_URL" >> "$REPORT_FILE"
 
-          MESSAGE="$(head -c 3800 "$REPORT_FILE")"
-          if [ "$(wc -c < "$REPORT_FILE")" -gt 3800 ]; then
+          {
+            printf '🔍 GitHub Account Status Report\n'
+            printf '🕒 Generated: %s\n' "$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            printf '━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n'
+            cat "$REPORT_FILE"
+            printf '\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n'
+            printf '📊 Summary\n'
+            printf '📦 Total checked          : %s\n' "$TOTAL"
+            printf '✅ Active                  : %s\n' "$ACTIVE"
+            printf '🚫 Suspended / Deleted    : %s\n' "$SUSPENDED"
+            printf '⚠️ Errors / other         : %s\n' "$OTHER"
+            printf '\n🔗 View full run: %s\n' "$RUN_URL"
+          } > /tmp/report_full.txt
+
+          MESSAGE="$(head -c 3800 /tmp/report_full.txt)"
+          if [ "$(wc -c < /tmp/report_full.txt)" -gt 3800 ]; then
             MESSAGE="${MESSAGE}
           … ✂️ (truncated — see full run link)"
           fi
 
-          jq -n --arg chat_id "$CHAT_ID" --arg text "$MESSAGE" \
+          jq -n --arg chat_id "$TELEGRAM_CHAT_ID" --arg text "$MESSAGE" \
             '{chat_id: $chat_id, text: $text, disable_web_page_preview: true}' \
             > /tmp/tg_payload.json
 
           resp=$(curl -sS -X POST \
-            "https://api.telegram.org/bot${TOKEN}/sendMessage" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
             -H "Content-Type: application/json" \
             --data @/tmp/tg_payload.json)
 
-          if echo "$resp" | jq -e '.ok == true' >/dev/null 2>&1; then
-            echo "✅ Telegram notification sent (problems found) 🎉"
-          else
-            echo "::error::❌ Telegram send failed: $resp"; exit 1
-          fi
+          echo "$resp" | jq -e '.ok == true' >/dev/null 2>&1 || exit 1
+          exit 0
